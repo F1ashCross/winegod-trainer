@@ -1,0 +1,178 @@
+#include "dll/overlay_ui.h"
+
+#include <Windows.h>
+#include <imgui.h>
+
+#include <atomic>
+#include <cstdio>
+
+#include "dll/game_hooks.h"
+
+namespace winegod::ui {
+
+namespace {
+std::atomic<bool> g_visible{true};
+}
+
+bool IsOverlayVisible() noexcept {
+    return g_visible.load(std::memory_order_relaxed);
+}
+
+void ToggleOverlayVisible() noexcept {
+    g_visible.store(!g_visible.load(std::memory_order_relaxed), std::memory_order_relaxed);
+}
+
+void SetupStyleAndFonts() {
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr; // Do not pollute game directory with imgui.ini
+
+    ImGui::StyleColorsDark();
+    ImGuiStyle& style = ImGui::GetStyle();
+    style.WindowRounding    = 8.0f;
+    style.FrameRounding     = 5.0f;
+    style.GrabRounding      = 4.0f;
+    style.WindowBorderSize  = 1.0f;
+    style.WindowPadding     = ImVec2(12.0f, 10.0f);
+    style.ItemSpacing       = ImVec2(8.0f, 7.0f);
+
+    ImVec4* colors = style.Colors;
+    colors[ImGuiCol_WindowBg]       = ImVec4(0.08f, 0.08f, 0.11f, 0.88f);
+    colors[ImGuiCol_TitleBg]        = ImVec4(0.16f, 0.10f, 0.22f, 0.94f);
+    colors[ImGuiCol_TitleBgActive]  = ImVec4(0.32f, 0.14f, 0.42f, 0.96f);
+    colors[ImGuiCol_Button]         = ImVec4(0.35f, 0.18f, 0.48f, 0.90f);
+    colors[ImGuiCol_ButtonHovered]  = ImVec4(0.48f, 0.24f, 0.64f, 1.00f);
+    colors[ImGuiCol_ButtonActive]   = ImVec4(0.58f, 0.28f, 0.76f, 1.00f);
+    colors[ImGuiCol_CheckMark]      = ImVec4(0.95f, 0.72f, 0.25f, 1.00f);
+    colors[ImGuiCol_FrameBg]        = ImVec4(0.18f, 0.18f, 0.24f, 0.90f);
+    colors[ImGuiCol_FrameBgHovered] = ImVec4(0.26f, 0.22f, 0.34f, 1.00f);
+
+    // Load Chinese font from Windows Fonts directory so CJK labels render crisply.
+    const char* fontCandidates[] = {
+        "C:\\Windows\\Fonts\\msyh.ttc",
+        "C:\\Windows\\Fonts\\msyh.ttf",
+        "C:\\Windows\\Fonts\\simhei.ttf",
+        "C:\\Windows\\Fonts\\simsun.ttc",
+    };
+    bool loaded = false;
+    for (const char* path : fontCandidates) {
+        if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
+            if (io.Fonts->AddFontFromFileTTF(path, 17.0f, nullptr, io.Fonts->GetGlyphRangesChineseFull())) {
+                loaded = true;
+                break;
+            }
+        }
+    }
+    if (!loaded) {
+        io.Fonts->AddFontDefault();
+    }
+}
+
+void RenderOverlay(const char* backendName) {
+    if (!IsOverlayVisible()) {
+        return;
+    }
+
+    const cheats::LiveSnapshot snap = cheats::GetSnapshot();
+    auto& cfg = cheats::Config();
+
+    ImGui::SetNextWindowPos(ImVec2(24.0f, 24.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(350.0f, 0.0f), ImGuiCond_FirstUseEver);
+
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings;
+    bool open = true;
+    if (!ImGui::Begin("酒鬼女神的酒诡 - 悬浮修改器 [INS 隐藏]###WineGodOverlay", &open, flags)) {
+        ImGui::End();
+        return;
+    }
+    if (!open) {
+        g_visible.store(false, std::memory_order_relaxed);
+    }
+
+    if (!snap.buildValid) {
+        ImGui::TextColored(
+            ImVec4(1.0f, 0.35f, 0.35f, 1.0f),
+            "版本不匹配 (TS=0x%08X, Img=0x%08X)",
+            snap.timeDateStamp, snap.sizeOfImage);
+        ImGui::TextWrapped("检测到游戏二进制指纹与已验证构建不一致，已锁定修改功能以防崩溃。");
+        ImGui::End();
+        return;
+    }
+
+    // Live status telemetry
+    ImGui::TextDisabled("渲染后端: %s  |  快捷键: INS / F1~F5", backendName ? backendName : "DXGI");
+    ImGui::Separator();
+
+    if (snap.hasProgress) {
+        ImGui::Text("硬币: %d / %d", snap.coins, snap.maxCoins);
+    } else {
+        ImGui::TextDisabled("硬币: 等待读取存档子系统...");
+    }
+
+    if (snap.hasPlayerStatus) {
+        ImGui::Text("玩家醉酒度: %d / %d%s",
+                    snap.playerAlcohol, snap.playerAlcoholMax,
+                    snap.playerBusted ? " [已醉倒]" : "");
+    } else {
+        ImGui::TextDisabled("玩家醉酒度: 未在对局中");
+    }
+
+    if (snap.hasBossStatus) {
+        ImGui::Text("Boss 醉酒度: %d / %d%s",
+                    snap.bossAlcohol, snap.bossAlcoholMax,
+                    snap.bossBusted ? " [已醉倒]" : "");
+    } else {
+        ImGui::TextDisabled("Boss 醉酒度: 未在对局中");
+    }
+
+    ImGui::Separator();
+
+    // Feature 1: Infinite Coins
+    bool infCoin = cfg.infiniteCoin.load(std::memory_order_relaxed);
+    if (ImGui::Checkbox("[F1] 1. 无限硬币", &infCoin)) {
+        cheats::SetInfiniteCoin(infCoin);
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("立即拉满##coin")) {
+        cfg.reqApplyCoinNow.store(true, std::memory_order_release);
+    }
+
+    // Feature 2: Super Icicle (Player AlcoholMax -> -1)
+    const auto maxMode = cheats::GetPlayerMaxMode();
+    bool icicle = (maxMode == cheats::PlayerMaxMode::SuperIcicle);
+    if (ImGui::Checkbox("[F2] 2. 超级冰锥 (醉酒度上限 = -1)", &icicle)) {
+        cheats::SetSuperIcicle(icicle);
+    }
+
+    // Feature 4: Thousand Cups (Player AlcoholMax -> 666)
+    bool thousandCups = (maxMode == cheats::PlayerMaxMode::ThousandCups);
+    if (ImGui::Checkbox("[F4] 4. 千杯不倒 (玩家醉酒上限 = 666)", &thousandCups)) {
+        cheats::SetThousandCups(thousandCups);
+    }
+
+    // Feature 3: Knockout Drug (Boss CurrentAlcohol -> 666)
+    if (ImGui::Button("[F3] 3. 蒙汗药 (Boss 醉酒度 -> 666)", ImVec2(-1.0f, 30.0f))) {
+        cheats::TriggerKnockoutBoss666();
+    }
+    bool lockBoss = cfg.lockBossDrunk666.load(std::memory_order_relaxed);
+    if (ImGui::Checkbox("持续锁定 Boss 醉酒度为 666", &lockBoss)) {
+        cheats::SetLockBossDrunk666(lockBoss);
+    }
+
+    // Feature 5: MJ Mode (Player 67/91, Boss 67/78)
+    if (ImGui::Button("[F5] 5. MJ形态 (玩家 67/91, Boss 67/78)", ImVec2(-1.0f, 30.0f))) {
+        cheats::TriggerMjMode();
+    }
+    if (maxMode == cheats::PlayerMaxMode::MjMode) {
+        if (ImGui::SmallButton("恢复玩家正常醉酒上限##mj_restore")) {
+            cheats::ResetPlayerMaxMode();
+        }
+    }
+
+    ImGui::Separator();
+    ImGui::TextColored(ImVec4(0.75f, 0.90f, 1.0f, 1.0f), "状态: %s",
+                       snap.statusText.empty() ? "就绪" : snap.statusText.c_str());
+
+    ImGui::End();
+}
+
+} // namespace winegod::ui
