@@ -204,6 +204,69 @@ void RenderOverlay(const char* backendName) {
 
     ImGui::Separator();
 
+    // Custom value panel: player / boss alcohol + caps, coins
+    if (ImGui::CollapsingHeader("自定义数值 (玩家 / Boss / 硬币)")) {
+        static int cPlyAlc = 0;
+        static int cPlyMax = 10;
+        static int cBossAlc = 0;
+        static int cBossMax = 10;
+        static int cCoinVal = 0;
+
+        if (ImGui::SmallButton("读取当前数值##cust_sync")) {
+            cPlyAlc = snap.playerAlcohol;
+            cPlyMax = snap.playerAlcoholMax > 0 ? snap.playerAlcoholMax : cPlyMax;
+            cBossAlc = snap.bossAlcohol;
+            cBossMax = snap.bossAlcoholMax > 0 ? snap.bossAlcoholMax : cBossMax;
+            cCoinVal = snap.coins;
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("改完点「应用」，下一帧写入");
+
+        ImGui::PushItemWidth(110.0f);
+        ImGui::InputInt("玩家醉酒度##ply_alc", &cPlyAlc, 1, 10);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("应用##ply_alc_apply")) {
+            cheats::RequestSetPlayerAlcohol(cPlyAlc);
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("当前 %d", snap.playerAlcohol);
+
+        ImGui::InputInt("玩家醉酒度上限##ply_max", &cPlyMax, 1, 10);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("应用##ply_max_apply")) {
+            cheats::RequestSetPlayerMax(cPlyMax);
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("当前 %d", snap.playerAlcoholMax);
+
+        ImGui::InputInt("Boss 醉酒度##boss_alc", &cBossAlc, 1, 10);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("应用##boss_alc_apply")) {
+            cheats::RequestSetBossAlcohol(cBossAlc);
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("当前 %d", snap.bossAlcohol);
+
+        ImGui::InputInt("Boss 醉酒度上限##boss_max", &cBossMax, 1, 10);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("应用##boss_max_apply")) {
+            cheats::RequestSetBossMax(cBossMax);
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("当前 %d", snap.bossAlcoholMax);
+
+        ImGui::InputInt("硬币##coin_val", &cCoinVal, 10, 100);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("应用##coin_val_apply")) {
+            cheats::RequestSetCoin(cCoinVal);
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("当前 %d / %d", snap.coins, snap.maxCoins);
+        ImGui::PopItemWidth();
+    }
+
+    ImGui::Separator();
+
     // Feature 6: game speed (CE-style timer scaling)
     ImGui::Text("游戏倍速: %.2fx%s", cheats::GetGameSpeed(),
                 snap.speedHackReady ? "" : "  [未启用]");

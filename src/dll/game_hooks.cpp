@@ -534,6 +534,76 @@ void OnGameThreadTick() {
         }
     }
 
+    // 6. Custom value panel (player / boss alcohol + cap, coins)
+    const int32_t setPlayerMax = g_cfg.reqSetPlayerMax.exchange(-1, std::memory_order_acq_rel);
+    if (setPlayerMax >= 0) {
+        if (handles.playerStatusComponent) {
+            int32_t v = setPlayerMax > 9999 ? 9999 : setPlayerMax;
+            g_cfg.playerMaxMode.store(static_cast<int32_t>(PlayerMaxMode::None),
+                                      std::memory_order_relaxed);
+            g_playerMaxCaptured = false; // a later mode re-captures from here
+            if (g_origDrinkerSetAlcoMax) {
+                g_origDrinkerSetAlcoMax(handles.playerStatusComponent, v);
+            } else {
+                ApplyDrinkerAlcoholMaxUnclamped(handles.playerStatusComponent, v);
+            }
+            char buf[96]{};
+            std::snprintf(buf, sizeof(buf), "玩家醉酒度上限已设为 %d", v);
+            newStatus = buf;
+        } else {
+            newStatus = "未找到玩家对局对象（请先进入酒局战斗）";
+        }
+    }
+
+    const int32_t setBossAlc = g_cfg.reqSetBossAlcohol.exchange(-1, std::memory_order_acq_rel);
+    if (setBossAlc >= 0) {
+        if (handles.bossStatusComponent) {
+            int32_t v = setBossAlc > 9999 ? 9999 : setBossAlc;
+            g_cfg.lockBossDrunk666.store(false, std::memory_order_relaxed); // stop the 666 pin
+            g_fnDrinkerSetCurrentAlco(handles.bossStatusComponent, v, 1);
+            char buf[96]{};
+            std::snprintf(buf, sizeof(buf), "Boss 醉酒度已设为 %d", v);
+            newStatus = buf;
+        } else {
+            newStatus = "未找到 Boss 对局对象（请先进入酒局战斗）";
+        }
+    }
+
+    const int32_t setBossMax = g_cfg.reqSetBossMax.exchange(-1, std::memory_order_acq_rel);
+    if (setBossMax >= 0) {
+        if (handles.bossStatusComponent) {
+            int32_t v = setBossMax > 9999 ? 9999 : setBossMax;
+            g_cfg.lockBossDrunk666.store(false, std::memory_order_relaxed);
+            if (g_origDrinkerSetAlcoMax) {
+                g_origDrinkerSetAlcoMax(handles.bossStatusComponent, v);
+            } else {
+                ApplyDrinkerAlcoholMaxUnclamped(handles.bossStatusComponent, v);
+            }
+            char buf[96]{};
+            std::snprintf(buf, sizeof(buf), "Boss 醉酒度上限已设为 %d", v);
+            newStatus = buf;
+        } else {
+            newStatus = "未找到 Boss 对局对象（请先进入酒局战斗）";
+        }
+    }
+
+    const int32_t setCoinVal = g_cfg.reqSetCoin.exchange(-1, std::memory_order_acq_rel);
+    if (setCoinVal >= 0) {
+        if (handles.playerProgressSubsystem) {
+            const auto progAddr = reinterpret_cast<uintptr_t>(handles.playerProgressSubsystem);
+            const int32_t cap = ReadMaxCoins(handles.playerProgressSubsystem);
+            int32_t v = setCoinVal;
+            if (cap > 0 && v > cap) v = cap;
+            if (v < 0) v = 0;
+            ue5::WriteI32(progAddr + offsets::player_progress::kCoin, v);
+            char buf[96]{};
+            std::snprintf(buf, sizeof(buf), "硬币已设为 %d", v);
+            newStatus = buf;
+        } else {
+            newStatus = "未找到存档子系统（仍在加载存档）";
+        }
+    }
+
     // Publish fresh snapshot for the render thread
     LiveSnapshot snap{};
     snap.buildValid     = g_build.fingerprintOk;
@@ -713,6 +783,33 @@ void CycleGameSpeed() {
 
 void PlayerSoberUp() {
     g_cfg.reqSetPlayerAlcohol.store(0, std::memory_order_release);
+}
+
+// Negative input is meaningless here and -1 is the "no request" sentinel, so clamp.
+static int32_t ClampRequest(int32_t value) noexcept {
+    if (value < 0) return 0;
+    if (value > 9999) return 9999;
+    return value;
+}
+
+void RequestSetPlayerAlcohol(int32_t value) {
+    g_cfg.reqSetPlayerAlcohol.store(ClampRequest(value), std::memory_order_release);
+}
+
+void RequestSetPlayerMax(int32_t value) {
+    g_cfg.reqSetPlayerMax.store(ClampRequest(value), std::memory_order_release);
+}
+
+void RequestSetBossAlcohol(int32_t value) {
+    g_cfg.reqSetBossAlcohol.store(ClampRequest(value), std::memory_order_release);
+}
+
+void RequestSetBossMax(int32_t value) {
+    g_cfg.reqSetBossMax.store(ClampRequest(value), std::memory_order_release);
+}
+
+void RequestSetCoin(int32_t value) {
+    g_cfg.reqSetCoin.store(value < 0 ? 0 : value, std::memory_order_release);
 }
 
 bool IsGlassEspEnabled() noexcept {

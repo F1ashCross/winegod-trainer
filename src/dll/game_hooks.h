@@ -30,8 +30,12 @@ struct CheatConfig {
     std::atomic<bool> reqKnockoutBossNow{false};
     std::atomic<bool> reqApplyMjModeNow{false};
 
-    // Edge-triggered single value write (-1 = no pending request)
+    // Edge-triggered single value writes (-1 = no pending request)
     std::atomic<int32_t> reqSetPlayerAlcohol{-1};
+    std::atomic<int32_t> reqSetPlayerMax{-1};
+    std::atomic<int32_t> reqSetBossAlcohol{-1};
+    std::atomic<int32_t> reqSetBossMax{-1};
+    std::atomic<int32_t> reqSetCoin{-1};
 };
 
 struct LiveSnapshot {
@@ -92,8 +96,13 @@ void SetGameSpeed(float speed);
 float GetGameSpeed();
 void CycleGameSpeed();
 
-// Custom value write (applied on the next Game Thread tick).
+// Custom value writes (applied on the next Game Thread tick).
 void PlayerSoberUp(); // player Alcohol -> 0
+void RequestSetPlayerAlcohol(int32_t value);
+void RequestSetPlayerMax(int32_t value);
+void RequestSetBossAlcohol(int32_t value);
+void RequestSetBossMax(int32_t value);
+void RequestSetCoin(int32_t value);
 
 // Glass ESP (score / proof of every cup on the board).
 bool IsGlassEspEnabled() noexcept;
