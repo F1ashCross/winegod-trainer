@@ -116,7 +116,7 @@ void RenderOverlay(const char* backendName) {
     }
     if (glassEsp) {
         if (!snap.glasses.empty()) {
-            ImGui::TextDisabled("场上 %d 杯", static_cast<int>(snap.glasses.size()));
+            ImGui::TextDisabled("场上 %d 杯（行序 = 屏幕左 → 右）", static_cast<int>(snap.glasses.size()));
             int idx = 0;
             for (const auto& g : snap.glasses) {
                 ++idx;
@@ -125,6 +125,10 @@ void RenderOverlay(const char* backendName) {
                 ImGui::TextColored(ImVec4(0.98f, 0.80f, 0.30f, 1.0f), "%d 分", g.score);
                 ImGui::SameLine(122.0f);
                 ImGui::TextDisabled("%d°", g.proof);
+                if (!g.hasLateral) {
+                    ImGui::SameLine(170.0f);
+                    ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.25f, 1.0f), "位置未知");
+                }
             }
         } else {
             ImGui::TextDisabled("场上没有酒杯（不在查验界面）");

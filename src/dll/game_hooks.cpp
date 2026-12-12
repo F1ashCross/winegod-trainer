@@ -56,6 +56,7 @@ bool    g_playerMaxCaptured = false;
 
 std::vector<scan::GlassInfo> g_glasses;
 int32_t g_drinkerScanCooldown = 0;
+std::string g_lastGlassSig;
 bool    g_speedHackReady = false;
 
 void LogLine(const std::string& msg) {
@@ -564,11 +565,12 @@ void OnGameThreadTick() {
         snap.bossBusted     = (*reinterpret_cast<const uint8_t*>(addr + offsets::drinker_status::kIsBusted)) != 0;
     }
 
-    // Cup census: every live glass that holds a drink, refreshed at ~2 Hz.
+    // Cup census: every live glass that holds a drink, refreshed at ~4 Hz so a
+    // mid-round shuffle of the cups is picked up quickly.
     if (g_cfg.showGlassEsp.load(std::memory_order_relaxed)) {
         if (g_drinkerScanCooldown <= 0) {
             scan::ScanGlasses(g_build.moduleBase, g_glasses);
-            g_drinkerScanCooldown = 20;
+            g_drinkerScanCooldown = 10;
         } else {
             --g_drinkerScanCooldown;
         }
@@ -577,6 +579,32 @@ void OnGameThreadTick() {
         g_drinkerScanCooldown = 0;
     }
     snap.glasses = g_glasses;
+
+    // Log the row order whenever it changes, so a mirrored axis can be identified
+    // afterwards without guessing (lateral sign + score per row).
+    {
+        std::string sig;
+        for (const auto& g : g_glasses) {
+            char buf[64]{};
+            std::snprintf(buf, sizeof(buf), "%.0f:%d/", g.hasLateral ? g.lateral : 0.0, g.score);
+            sig += buf;
+        }
+        if (sig != g_lastGlassSig) {
+            g_lastGlassSig = sig;
+            if (g_glasses.empty()) {
+                LogLine("[WineGod] cups: none");
+            } else {
+                std::string line = "[WineGod] cups L->R:";
+                for (const auto& g : g_glasses) {
+                    char buf[64]{};
+                    std::snprintf(buf, sizeof(buf), "  lateral=%.1f score=%d proof=%d",
+                                  g.hasLateral ? g.lateral : 0.0, g.score, g.proof);
+                    line += buf;
+                }
+                LogLine(line);
+            }
+        }
+    }
 
     {
         std::lock_guard<std::mutex> lock(g_snapMutex);

@@ -37,6 +37,7 @@ inline constexpr uintptr_t kRvaClassDrinkerPlayer            = 0x08AFEF20; // AB
 inline constexpr uintptr_t kRvaClassMainGameSubsystem        = 0x08AFFFC8; // UBCS_MainGameSubsystem::StaticClass()
 inline constexpr uintptr_t kRvaClassPlayerProgressSubsystem   = 0x08B003D0; // UBCS_PlayerProgressSubsystem::StaticClass()
 inline constexpr uintptr_t kRvaClassGlass                     = 0x08B004C0; // ABCS_Glass::StaticClass()
+inline constexpr uintptr_t kRvaClassGlassPlacementHandler      = 0x08AFFCE0; // UBCS_GlassPlacementHandler::StaticClass()
 inline constexpr uintptr_t kRvaClassDrinkDataAsset            = 0x08AFEDD0; // UBCS_DrinkDataAsset::StaticClass()
 
 // --- /Script/Bacchus Native Functions ---
@@ -102,6 +103,24 @@ namespace glass {
     // UBCS_DrinkDataAsset* attached to a spawned cup (verified live: 3 cups on the
     // 查验 board each carried a distinct asset, proof 50 / 10 / 20).
     inline constexpr size_t kDrinkDataAssetPtr = 0x02E0;
+
+    // Root component (USceneComponent*) of the cup actor.
+    inline constexpr size_t kRootComponent = 0x01B8;
+
+    // Two identical transform blocks live on the root component (base 0x100 and
+    // 0x138, stride 0x38). Inside each block the 3 doubles are laid out as
+    //   +0x08 depth  (constant for a whole row of cups)
+    //   +0x10 lateral (the only component that differs between cups on the board)
+    //   +0x18 height (constant for a whole row)
+    // Verified live on a 3-cup board: depth 0, lateral 0 / +26 / -26, height -140.
+    inline constexpr size_t kLateralCoord = 0x0110; // double
+    inline constexpr size_t kHeightCoord  = 0x0118; // double
+}
+
+namespace glass_placement {
+    // TArray<ABCS_Glass*> in UBCS_GlassPlacementHandler holding the cups in the
+    // game's own placement order (verified live: exactly the 3 board cups).
+    inline constexpr size_t kGlassesArray = 0x0310; // {ptr, num, max}
 }
 
 namespace drink_data {
