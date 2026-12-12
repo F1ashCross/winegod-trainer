@@ -4,22 +4,25 @@
 #include <MinHook.h>
 
 #include <algorithm>
+#include <cstdio>
+#include <fstream>
 #include <mutex>
+#include <string>
 
 #include "common/offsets.h"
+#include "dll/speed_hack.h"
 
 namespace winegod::cheats {
 
 namespace {
 
-using FnSetCoin                = void(__fastcall*)(void* self, int32_t newCoin);
-using FnSetCoinInternal        = void(__fastcall*)(void* self, int32_t newCoin, uint8_t bNotify);
-using FnGetAlcoholMax          = int32_t(__fastcall*)(void* self);
-using FnRefreshAlcoholMax      = void(__fastcall*)(void* self);
-using FnDrinkerSetAlcoholMax   = void(__fastcall*)(void* self, int32_t newMax);
-using FnDrinkerSetCurrentAlco  = void(__fastcall*)(void* self, int32_t newAlcohol, uint8_t bUpdatePrev);
-using FnWeakObjectPtrGet       = void*(__fastcall*)(const void* weakPtr);
-using FnProcessMulticast       = void(__fastcall*)(const void* multicastDelegate, void* params);
+using FnGetCoin              = void(__fastcall*)(void* self);
+using FnSetCoin              = void(__fastcall*)(void* self, int32_t newCoin);
+using FnGetAlcoholMax        = int32_t(__fastcall*)(void* self);
+using FnDrinkerSetAlcoholMax = void(__fastcall*)(void* self, int32_t newMax);
+using FnDrinkerSetCurrentAlc = void(__fastcall*)(void* self, int32_t newAlcohol, uint8_t bUpdatePrev);
+using FnWeakObjectPtrGet     = void*(__fastcall*)(const void* weakPtr);
+using FnProcessMulticast     = void(__fastcall*)(const void* multicastDelegate, void* params);
 
 CheatConfig g_cfg{};
 ue5::BuildInfo g_build{};
@@ -28,17 +31,12 @@ bool g_hooksInstalled = false;
 std::mutex g_snapMutex;
 LiveSnapshot g_snapshot{};
 
-FnSetCoin               g_fnSetCoin               = nullptr;
-FnSetCoinInternal       g_origSetCoinInternal     = nullptr;
-FnGetAlcoholMax         g_origGetAlcoholMax       = nullptr;
-FnRefreshAlcoholMax     g_fnRefreshAlcoholMax     = nullptr;
+// Verified native addresses for the current Steam build.
 FnDrinkerSetAlcoholMax  g_origDrinkerSetAlcoMax   = nullptr;
-FnDrinkerSetCurrentAlco g_fnDrinkerSetCurrentAlco = nullptr;
+FnDrinkerSetCurrentAlc g_fnDrinkerSetCurrentAlco = nullptr;
 FnWeakObjectPtrGet      g_fnWeakPtrGet            = nullptr;
 FnProcessMulticast      g_fnProcessMulticast      = nullptr;
 
-void* g_targetSetCoinInternal   = nullptr;
-void* g_targetGetAlcoholMax     = nullptr;
 void* g_targetDrinkerSetAlcoMax = nullptr;
 
 constexpr int32_t kInfiniteCoinTarget  = 999999;
@@ -48,6 +46,46 @@ constexpr int32_t kKnockoutBossAlcohol = 666;
 constexpr int32_t kMjCurrentAlcohol    = 67;
 constexpr int32_t kMjPlayerAlcoholMax  = 91;
 constexpr int32_t kMjBossAlcoholMax    = 78;
+
+HMODULE g_selfModuleForLog = nullptr;
+bool  g_loggedHandles    = false;
+
+// Captured "natural" values so unchecking restores gameplay instead of leaving 666 forever.
+int32_t g_capturedPlayerMax = -1;
+bool    g_playerMaxCaptured = false;
+
+std::vector<scan::GlassInfo> g_glasses;
+int32_t g_drinkerScanCooldown = 0;
+bool    g_speedHackReady = false;
+
+void LogLine(const std::string& msg) {
+    HMODULE hMod = g_selfModuleForLog;
+    if (!hMod) {
+        HMODULE found = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(&LogLine)), &found);
+        hMod = found;
+        g_selfModuleForLog = found;
+    }
+    if (!hMod) {
+        return;
+    }
+    wchar_t dllPath[MAX_PATH]{};
+    if (GetModuleFileNameW(hMod, dllPath, MAX_PATH) == 0) {
+        return;
+    }
+    std::wstring logPath(dllPath);
+    const size_t slash = logPath.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) {
+        logPath = logPath.substr(0, slash + 1) + L"WineGodOverlay.log";
+    } else {
+        logPath = L"WineGodOverlay.log";
+    }
+    std::ofstream ofs(logPath.c_str(), std::ios::app);
+    if (ofs) {
+        ofs << msg << "\n";
+    }
+}
 
 bool TryGetPlayerMaxOverride(int32_t& outMax) noexcept {
     switch (static_cast<PlayerMaxMode>(g_cfg.playerMaxMode.load(std::memory_order_relaxed))) {
@@ -102,7 +140,7 @@ void ApplyDrinkerAlcoholMaxUnclamped(void* statusComp, int32_t newMax) noexcept 
         ue5::WriteF32(compAddr + offsets::drinker_status::kAlcoholPercent, 0.0f);
     }
 
-    // Broadcast OnUpdatedAlcoholMax(OwnerDrinker) identically to 0x4DA8B05..0x4DA8B26.
+    // Broadcast OnUpdatedAlcoholMax(OwnerDrinker) exactly like the native setter does.
     if (g_fnWeakPtrGet && g_fnProcessMulticast) {
         void* ownerDrinker = g_fnWeakPtrGet(
             reinterpret_cast<const void*>(compAddr + offsets::drinker_status::kOwnerDrinkerWeakPtr));
@@ -111,23 +149,6 @@ void ApplyDrinkerAlcoholMaxUnclamped(void* statusComp, int32_t newMax) noexcept 
             reinterpret_cast<const void*>(compAddr + offsets::drinker_status::kOnUpdatedAlcoholMaxDelegate),
             &param);
     }
-}
-
-void __fastcall DetourSetCoinInternal(void* self, int32_t newCoin, uint8_t bNotify) {
-    if (g_cfg.infiniteCoin.load(std::memory_order_relaxed)) {
-        if (newCoin < kInfiniteCoinTarget) {
-            newCoin = kInfiniteCoinTarget;
-        }
-    }
-    g_origSetCoinInternal(self, newCoin, bNotify);
-}
-
-int32_t __fastcall DetourGetAlcoholMax(void* self) {
-    int32_t overrideVal = 0;
-    if (TryGetPlayerMaxOverride(overrideVal)) {
-        return overrideVal;
-    }
-    return g_origGetAlcoholMax(self);
 }
 
 void __fastcall DetourDrinkerSetAlcoholMax(void* self, int32_t newMax) {
@@ -139,6 +160,8 @@ void __fastcall DetourDrinkerSetAlcoholMax(void* self, int32_t newMax) {
     g_origDrinkerSetAlcoMax(self, newMax);
 }
 
+// Reads the coin cap from the progress config asset. Falls back to a conservative cap when
+// the config layout does not look sane (keeps us from writing garbage into the save state).
 int32_t ReadMaxCoins(void* playerProgress) noexcept {
     if (!ue5::IsCanonicalUserPtr(playerProgress)) {
         return kInfiniteCoinTarget;
@@ -146,9 +169,9 @@ int32_t ReadMaxCoins(void* playerProgress) noexcept {
     const auto addr = reinterpret_cast<uintptr_t>(playerProgress);
     void* cfg = ue5::ReadPtr(addr + offsets::player_progress::kConfigAssetPtr);
     if (ue5::IsCanonicalUserPtr(cfg)) {
-        const int32_t cap = ue5::ReadI32(
-            reinterpret_cast<uintptr_t>(cfg) + offsets::player_progress::kConfigMaxCoins);
-        if (cap > 0) {
+        const auto cfgAddr = reinterpret_cast<uintptr_t>(cfg);
+        const int32_t cap = ue5::ReadI32(cfgAddr + offsets::player_progress::kConfigMaxCoins);
+        if (cap > 0 && cap <= 10000000) {
             return cap;
         }
     }
@@ -158,6 +181,93 @@ int32_t ReadMaxCoins(void* playerProgress) noexcept {
 void UpdateStatusMessage(const std::string& msg) {
     std::lock_guard<std::mutex> lock(g_snapMutex);
     g_snapshot.statusText = msg;
+}
+
+// Optional one-shot self test: if "winegod_selftest.flag" sits next to the DLL, apply the
+// Thousand Cups override once and log the resulting component state. Read-only for saves.
+bool SelfTestRequested() {
+    static int cached = -1;
+    if (cached >= 0) {
+        return cached == 1;
+    }
+    HMODULE hMod = g_selfModuleForLog;
+    if (!hMod) {
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(reinterpret_cast<void*>(&SelfTestRequested)), &hMod);
+    }
+    wchar_t dllPath[MAX_PATH]{};
+    if (!hMod || GetModuleFileNameW(hMod, dllPath, MAX_PATH) == 0) {
+        cached = 0;
+        return false;
+    }
+    std::wstring flagPath(dllPath);
+    const size_t slash = flagPath.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) {
+        flagPath = flagPath.substr(0, slash + 1) + L"winegod_selftest.flag";
+    } else {
+        flagPath = L"winegod_selftest.flag";
+    }
+    const DWORD attrs = GetFileAttributesW(flagPath.c_str());
+    cached = (attrs != INVALID_FILE_ATTRIBUTES) ? 1 : 0;
+    return cached == 1;
+}
+
+void LogResolvedHandles(const ue5::BacchusHandles& h) {
+    if (g_loggedHandles) {
+        return;
+    }
+    if (!h.playerProgressSubsystem && !h.mainGameSubsystem) {
+        return;
+    }
+    g_loggedHandles = true;
+
+    char buf[512]{};
+    const auto prog = reinterpret_cast<uintptr_t>(h.playerProgressSubsystem);
+    const int32_t coin = h.playerProgressSubsystem
+        ? ue5::ReadI32(prog + offsets::player_progress::kCoin) : -1;
+    void* cfg = h.playerProgressSubsystem
+        ? ue5::ReadPtr(prog + offsets::player_progress::kConfigAssetPtr) : nullptr;
+    const uintptr_t cfgAddr = reinterpret_cast<uintptr_t>(cfg);
+    int32_t cfgC0 = 0, cfgC4 = 0, cfgD8 = 0, cfg100 = 0;
+    if (ue5::IsCanonicalUserPtr(cfg)) {
+        cfgC0  = ue5::ReadI32(cfgAddr + 0x00C0);
+        cfgC4  = ue5::ReadI32(cfgAddr + 0x00C4);
+        cfgD8  = ue5::ReadI32(cfgAddr + 0x00D8);
+        cfg100 = ue5::ReadI32(cfgAddr + 0x0100);
+    }
+    std::snprintf(buf, sizeof(buf),
+                  "[WineGod] resolved prog=0x%llX mainGame=0x%llX playerDrinker=0x%llX bossDrinker=0x%llX "
+                  "playerComp=0x%llX bossComp=0x%llX coin=%d cfg=0x%llX cfg[C0]=%d cfg[C4]=%d cfg[D8]=%d cfg[100]=%d",
+                  static_cast<unsigned long long>(prog),
+                  static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(h.mainGameSubsystem)),
+                  static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(h.activePlayerDrinker)),
+                  static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(h.activeBartenderDrinker)),
+                  static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(h.playerStatusComponent)),
+                  static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(h.bossStatusComponent)),
+                  coin,
+                  static_cast<unsigned long long>(cfgAddr),
+                  cfgC0, cfgC4, cfgD8, cfg100);
+    LogLine(buf);
+
+    if (h.playerStatusComponent) {
+        const auto c = reinterpret_cast<uintptr_t>(h.playerStatusComponent);
+        std::snprintf(buf, sizeof(buf),
+                      "[WineGod] playerComp cur=%d max=%d pctOffset=0x%X owner=0x%llX",
+                      ue5::ReadI32(c + offsets::drinker_status::kCurrentAlcohol),
+                      ue5::ReadI32(c + offsets::drinker_status::kAlcoholMax),
+                      static_cast<unsigned>(offsets::drinker_status::kAlcoholPercent),
+                      static_cast<unsigned long long>(
+                          reinterpret_cast<uintptr_t>(ue5::ReadPtr(c + offsets::drinker_status::kOwnerActorPtr))));
+        LogLine(buf);
+    }
+    if (h.bossStatusComponent) {
+        const auto c = reinterpret_cast<uintptr_t>(h.bossStatusComponent);
+        std::snprintf(buf, sizeof(buf),
+                      "[WineGod] bossComp   cur=%d max=%d",
+                      ue5::ReadI32(c + offsets::drinker_status::kCurrentAlcohol),
+                      ue5::ReadI32(c + offsets::drinker_status::kAlcoholMax));
+        LogLine(buf);
+    }
 }
 
 } // namespace
@@ -189,79 +299,65 @@ bool Initialize(const ue5::BuildInfo& buildInfo) {
     }
 
     const uintptr_t base = buildInfo.moduleBase;
-    g_fnSetCoin               = reinterpret_cast<FnSetCoin>(base + offsets::kRvaPlayerProgressSetCoin);
-    g_fnRefreshAlcoholMax     = reinterpret_cast<FnRefreshAlcoholMax>(base + offsets::kRvaPlayerProgressRefreshAlcoholMax);
-    g_fnDrinkerSetCurrentAlco = reinterpret_cast<FnDrinkerSetCurrentAlco>(base + offsets::kRvaDrinkerStatusSetCurrentAlcohol);
+    g_fnDrinkerSetCurrentAlco = reinterpret_cast<FnDrinkerSetCurrentAlc>(base + offsets::kRvaDrinkerStatusSetCurrentAlcohol);
     g_fnWeakPtrGet            = reinterpret_cast<FnWeakObjectPtrGet>(base + offsets::kRvaWeakObjectPtrGet);
     g_fnProcessMulticast      = reinterpret_cast<FnProcessMulticast>(base + offsets::kRvaProcessMulticastDelegate);
 
-    g_targetSetCoinInternal   = reinterpret_cast<void*>(base + offsets::kRvaPlayerProgressSetCoinInternal);
-    g_targetGetAlcoholMax     = reinterpret_cast<void*>(base + offsets::kRvaPlayerProgressGetAlcoholMax);
     g_targetDrinkerSetAlcoMax = reinterpret_cast<void*>(base + offsets::kRvaDrinkerStatusSetAlcoholMax);
 
-    bool created1 = false, created2 = false, created3 = false;
-    bool enabled1 = false, enabled2 = false, enabled3 = false;
-
-    auto rollback = [&]() {
-        if (enabled3) MH_DisableHook(g_targetDrinkerSetAlcoMax);
-        if (enabled2) MH_DisableHook(g_targetGetAlcoholMax);
-        if (enabled1) MH_DisableHook(g_targetSetCoinInternal);
-        if (created3) MH_RemoveHook(g_targetDrinkerSetAlcoMax);
-        if (created2) MH_RemoveHook(g_targetGetAlcoholMax);
-        if (created1) MH_RemoveHook(g_targetSetCoinInternal);
-        g_hooksInstalled = false;
-    };
-
-    if (MH_CreateHook(g_targetSetCoinInternal, &DetourSetCoinInternal,
-                      reinterpret_cast<void**>(&g_origSetCoinInternal)) != MH_OK) {
-        rollback();
-        UpdateStatusMessage("安装 SetCoin Hook 失败");
-        return false;
+    {
+        const auto* p = static_cast<const uint8_t*>(g_targetDrinkerSetAlcoMax);
+        char buf[192]{};
+        std::snprintf(buf, sizeof(buf),
+                      "[WineGod] hook target 0x%llX before = %02X %02X %02X %02X %02X %02X %02X %02X",
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(p)),
+                      p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+        LogLine(buf);
     }
-    created1 = true;
-
-    if (MH_CreateHook(g_targetGetAlcoholMax, &DetourGetAlcoholMax,
-                      reinterpret_cast<void**>(&g_origGetAlcoholMax)) != MH_OK) {
-        rollback();
-        UpdateStatusMessage("安装 GetAlcoholMax Hook 失败");
-        return false;
-    }
-    created2 = true;
 
     if (MH_CreateHook(g_targetDrinkerSetAlcoMax, &DetourDrinkerSetAlcoholMax,
                       reinterpret_cast<void**>(&g_origDrinkerSetAlcoMax)) != MH_OK) {
-        rollback();
         UpdateStatusMessage("安装 DrinkerStatus::SetAlcoholMax Hook 失败");
-        return false;
+        g_origDrinkerSetAlcoMax = nullptr;
+        return true;
     }
-    created3 = true;
-
-    if (MH_EnableHook(g_targetSetCoinInternal) != MH_OK) {
-        rollback();
-        UpdateStatusMessage("启用 SetCoin Hook 失败");
-        return false;
-    }
-    enabled1 = true;
-
-    if (MH_EnableHook(g_targetGetAlcoholMax) != MH_OK) {
-        rollback();
-        UpdateStatusMessage("启用 GetAlcoholMax Hook 失败");
-        return false;
-    }
-    enabled2 = true;
 
     if (MH_EnableHook(g_targetDrinkerSetAlcoMax) != MH_OK) {
-        rollback();
+        MH_RemoveHook(g_targetDrinkerSetAlcoMax);
+        g_targetDrinkerSetAlcoMax = nullptr;
+        g_origDrinkerSetAlcoMax = nullptr;
         UpdateStatusMessage("启用 DrinkerStatus::SetAlcoholMax Hook 失败");
-        return false;
+        return true;
     }
-    enabled3 = true;
+
+    {
+        const auto* p = static_cast<const uint8_t*>(g_targetDrinkerSetAlcoMax);
+        char buf[192]{};
+        std::snprintf(buf, sizeof(buf),
+                      "[WineGod] hook target after  = %02X %02X %02X %02X %02X %02X %02X %02X (trampoline=0x%llX)",
+                      p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7],
+                      static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(g_origDrinkerSetAlcoMax)));
+        LogLine(buf);
+    }
 
     g_hooksInstalled = true;
     {
         std::lock_guard<std::mutex> lock(g_snapMutex);
         g_snapshot.hooksInstalled = true;
-        g_snapshot.statusText = "就绪（构建校验通过，Hook 已激活）";
+        g_snapshot.statusText = "就绪（已适配最新版本构建）";
+    }
+    LogLine("[WineGod] SetAlcoholMax hook installed");
+
+    // CE-style speed hack: independent of the game build, only needs the process to be the
+    // right executable (it scales Win32 timers, not game memory).
+    if (buildInfo.moduleNameOk) {
+        if (speedhack::Install()) {
+            LogLine("[WineGod] speedhack installed (QPC + GetTickCount64 + timeGetTime)");
+            g_speedHackReady = true;
+            g_snapshot.speedHackReady = true;
+        } else {
+            LogLine("[WineGod] speedhack install FAILED");
+        }
     }
     return true;
 }
@@ -270,23 +366,57 @@ void Shutdown() {
     g_cfg.infiniteCoin.store(false);
     g_cfg.playerMaxMode.store(static_cast<int32_t>(PlayerMaxMode::None));
     g_cfg.lockBossDrunk666.store(false);
-    if (g_hooksInstalled) {
+    speedhack::Shutdown();
+    if (g_hooksInstalled && g_targetDrinkerSetAlcoMax) {
         MH_DisableHook(g_targetDrinkerSetAlcoMax);
-        MH_DisableHook(g_targetGetAlcoholMax);
-        MH_DisableHook(g_targetSetCoinInternal);
         g_hooksInstalled = false;
     }
 }
 
 void OnGameThreadTick() {
-    if (!g_build.fingerprintOk || !g_hooksInstalled) {
+    if (!g_build.fingerprintOk) {
+        return;
+    }
+    if (!g_fnDrinkerSetCurrentAlco) {
         return;
     }
 
     const ue5::BacchusHandles handles = ue5::ResolveBacchusHandles(g_build.moduleBase);
+    LogResolvedHandles(handles);
+
+    // ---- optional self test (only when winegod_selftest.flag exists next to the DLL) ----
+    static int  s_selfTestStage = 0;
+    if (SelfTestRequested() && handles.playerStatusComponent && s_selfTestStage < 3) {
+        const auto c = reinterpret_cast<uintptr_t>(handles.playerStatusComponent);
+        char buf[256]{};
+        if (s_selfTestStage == 0) {
+            std::snprintf(buf, sizeof(buf), "[WineGod] selftest before: max=%d cur=%d",
+                          ue5::ReadI32(c + offsets::drinker_status::kAlcoholMax),
+                          ue5::ReadI32(c + offsets::drinker_status::kCurrentAlcohol));
+            LogLine(buf);
+            SetThousandCups(true);
+            s_selfTestStage = 1;
+        } else if (s_selfTestStage == 1) {
+            std::snprintf(buf, sizeof(buf), "[WineGod] selftest applied: max=%d cur=%d busted=%d",
+                          ue5::ReadI32(c + offsets::drinker_status::kAlcoholMax),
+                          ue5::ReadI32(c + offsets::drinker_status::kCurrentAlcohol),
+                          static_cast<int>(*reinterpret_cast<const uint8_t*>(c + offsets::drinker_status::kIsBusted)));
+            LogLine(buf);
+            ResetPlayerMaxMode();
+            s_selfTestStage = 2;
+        } else {
+            std::snprintf(buf, sizeof(buf), "[WineGod] selftest restored: max=%d cur=%d",
+                          ue5::ReadI32(c + offsets::drinker_status::kAlcoholMax),
+                          ue5::ReadI32(c + offsets::drinker_status::kCurrentAlcohol));
+            LogLine(buf);
+            s_selfTestStage = 3;
+        }
+    }
+
     std::string newStatus;
 
-    // 1. Infinite Coins
+    // 1. Infinite Coins — the current build no longer exposes SetCoinInternal in a way we can
+    //    hook safely, so the coin counter is topped up on every game-thread tick instead.
     const bool infCoin = g_cfg.infiniteCoin.load(std::memory_order_relaxed);
     const bool applyCoin = g_cfg.reqApplyCoinNow.exchange(false, std::memory_order_acq_rel);
     if (handles.playerProgressSubsystem && (infCoin || applyCoin)) {
@@ -294,11 +424,13 @@ void OnGameThreadTick() {
         const int32_t curCoins = ue5::ReadI32(progAddr + offsets::player_progress::kCoin);
         const int32_t capCoins = ReadMaxCoins(handles.playerProgressSubsystem);
         const int32_t desired  = std::min(kInfiniteCoinTarget, capCoins);
-        if (curCoins < desired) {
-            g_fnSetCoin(handles.playerProgressSubsystem, desired);
+        if (curCoins >= 0 && curCoins < desired) {
+            ue5::WriteI32(progAddr + offsets::player_progress::kCoin, desired);
             if (applyCoin) {
                 newStatus = "无限硬币已生效";
             }
+        } else if (applyCoin) {
+            newStatus = "无限硬币已生效";
         }
     }
 
@@ -307,14 +439,12 @@ void OnGameThreadTick() {
     const bool hasMaxOverride = TryGetPlayerMaxOverride(overrideMax);
     const bool syncMax = g_cfg.reqSyncPlayerMaxNow.exchange(false, std::memory_order_acq_rel);
     if (hasMaxOverride) {
-        if (handles.playerProgressSubsystem) {
-            const auto progAddr = reinterpret_cast<uintptr_t>(handles.playerProgressSubsystem);
-            if (syncMax || ue5::ReadI32(progAddr + offsets::player_progress::kCachedAlcoholMax) != overrideMax) {
-                g_fnRefreshAlcoholMax(handles.playerProgressSubsystem);
-            }
-        }
         if (handles.playerStatusComponent) {
             const auto compAddr = reinterpret_cast<uintptr_t>(handles.playerStatusComponent);
+            if (!g_playerMaxCaptured) {
+                g_capturedPlayerMax = ue5::ReadI32(compAddr + offsets::drinker_status::kAlcoholMax);
+                g_playerMaxCaptured = true;
+            }
             if (syncMax || ue5::ReadI32(compAddr + offsets::drinker_status::kAlcoholMax) != overrideMax) {
                 ApplyDrinkerAlcoholMaxUnclamped(handles.playerStatusComponent, overrideMax);
             }
@@ -332,24 +462,21 @@ void OnGameThreadTick() {
             }
         }
     } else if (syncMax) {
-        int32_t restoredMax = 0;
-        if (handles.playerProgressSubsystem) {
-            g_fnRefreshAlcoholMax(handles.playerProgressSubsystem);
-            restoredMax = g_origGetAlcoholMax(handles.playerProgressSubsystem);
+        if (handles.playerStatusComponent && g_playerMaxCaptured) {
+            const auto compAddr = reinterpret_cast<uintptr_t>(handles.playerStatusComponent);
+            ue5::WriteI32(compAddr + offsets::drinker_status::kAlcoholMax, g_capturedPlayerMax);
+            g_fnDrinkerSetCurrentAlco(handles.playerStatusComponent,
+                                      ue5::ReadI32(compAddr + offsets::drinker_status::kCurrentAlcohol), 1);
         }
-        if (handles.playerStatusComponent && restoredMax > 0) {
-            g_origDrinkerSetAlcoMax(handles.playerStatusComponent, restoredMax);
-        }
+        g_playerMaxCaptured = false;
+        g_capturedPlayerMax = -1;
         newStatus = "已恢复玩家正常醉酒度上限";
     }
 
     // 3. MJ Mode (Player: 67 / 91, Boss: 67 / 78)
-    // Set AlcoholMax BEFORE CurrentAlcohol so AlcoholPercent and DrinkerAlcoholState compute cleanly.
+    // Set AlcoholMax BEFORE CurrentAlcohol so AlcoholPercent / DrinkerAlcoholState recompute cleanly.
     const bool applyMj = g_cfg.reqApplyMjModeNow.exchange(false, std::memory_order_acq_rel);
     if (applyMj) {
-        if (handles.playerProgressSubsystem) {
-            g_fnRefreshAlcoholMax(handles.playerProgressSubsystem);
-        }
         bool playerOk = false;
         bool bossOk = false;
         if (handles.playerStatusComponent) {
@@ -358,7 +485,11 @@ void OnGameThreadTick() {
             playerOk = true;
         }
         if (handles.bossStatusComponent) {
-            g_origDrinkerSetAlcoMax(handles.bossStatusComponent, kMjBossAlcoholMax);
+            if (g_origDrinkerSetAlcoMax) {
+                g_origDrinkerSetAlcoMax(handles.bossStatusComponent, kMjBossAlcoholMax);
+            } else {
+                ApplyDrinkerAlcoholMaxUnclamped(handles.bossStatusComponent, kMjBossAlcoholMax);
+            }
             g_fnDrinkerSetCurrentAlco(handles.bossStatusComponent, kMjCurrentAlcohol, 1);
             bossOk = true;
         }
@@ -389,10 +520,24 @@ void OnGameThreadTick() {
         }
     }
 
+    // 5. F7 sober-up: player Alcohol -> 0
+    const int32_t setPlayerAlc = g_cfg.reqSetPlayerAlcohol.exchange(-1, std::memory_order_acq_rel);
+    if (setPlayerAlc >= 0) {
+        if (handles.playerStatusComponent) {
+            int32_t v = setPlayerAlc;
+            if (v > 9999) v = 9999;
+            g_fnDrinkerSetCurrentAlco(handles.playerStatusComponent, v, 1);
+            newStatus = (v == 0) ? "已醒酒：玩家醉酒度归零" : "玩家醉酒度已更新";
+        } else {
+            newStatus = "未找到玩家对局对象（请先进入酒局战斗）";
+        }
+    }
+
     // Publish fresh snapshot for the render thread
     LiveSnapshot snap{};
     snap.buildValid     = g_build.fingerprintOk;
-    snap.hooksInstalled = g_hooksInstalled;
+    snap.hooksInstalled = g_hooksInstalled || (g_origDrinkerSetAlcoMax != nullptr);
+    snap.speedHackReady = g_speedHackReady;
     snap.timeDateStamp  = g_build.timeDateStamp;
     snap.sizeOfImage    = g_build.sizeOfImage;
 
@@ -418,6 +563,20 @@ void OnGameThreadTick() {
         snap.bossAlcoholMax = ue5::ReadI32(addr + offsets::drinker_status::kAlcoholMax);
         snap.bossBusted     = (*reinterpret_cast<const uint8_t*>(addr + offsets::drinker_status::kIsBusted)) != 0;
     }
+
+    // Cup census: every live glass that holds a drink, refreshed at ~2 Hz.
+    if (g_cfg.showGlassEsp.load(std::memory_order_relaxed)) {
+        if (g_drinkerScanCooldown <= 0) {
+            scan::ScanGlasses(g_build.moduleBase, g_glasses);
+            g_drinkerScanCooldown = 20;
+        } else {
+            --g_drinkerScanCooldown;
+        }
+    } else {
+        g_glasses.clear();
+        g_drinkerScanCooldown = 0;
+    }
+    snap.glasses = g_glasses;
 
     {
         std::lock_guard<std::mutex> lock(g_snapMutex);
@@ -492,10 +651,53 @@ void TriggerKnockoutBoss666() {
 }
 
 void TriggerMjMode() {
-    // Disarm Boss 666 lock so it does not overwrite Boss alcohol 67.
     g_cfg.lockBossDrunk666.store(false, std::memory_order_relaxed);
     g_cfg.playerMaxMode.store(static_cast<int32_t>(PlayerMaxMode::MjMode), std::memory_order_relaxed);
     g_cfg.reqApplyMjModeNow.store(true, std::memory_order_release);
+}
+
+void SetGameSpeed(float speed) {
+    if (speed < 0.1f) speed = 0.1f;
+    if (speed > 10.0f) speed = 10.0f;
+    speedhack::SetSpeed(speed);
+    g_cfg.gameSpeed.store(speed, std::memory_order_relaxed);
+    char buf[96]{};
+    std::snprintf(buf, sizeof(buf), "游戏倍速: %.2fx", speed);
+    UpdateStatusMessage(buf);
+}
+
+float GetGameSpeed() {
+    return speedhack::GetSpeed();
+}
+
+void CycleGameSpeed() {
+    static const float kSteps[] = {1.0f, 1.5f, 2.0f, 3.0f, 5.0f, 0.5f};
+    const float cur = speedhack::GetSpeed();
+    size_t next = 0;
+    for (size_t i = 0; i < sizeof(kSteps) / sizeof(kSteps[0]); ++i) {
+        if (kSteps[i] > cur + 0.001f) {
+            next = i;
+            break;
+        }
+    }
+    SetGameSpeed(kSteps[next]);
+}
+
+void PlayerSoberUp() {
+    g_cfg.reqSetPlayerAlcohol.store(0, std::memory_order_release);
+}
+
+bool IsGlassEspEnabled() noexcept {
+    return g_cfg.showGlassEsp.load(std::memory_order_relaxed);
+}
+
+void SetGlassEsp(bool enabled) {
+    g_cfg.showGlassEsp.store(enabled, std::memory_order_relaxed);
+    UpdateStatusMessage(enabled ? "酒杯透视已开启" : "酒杯透视已关闭");
+}
+
+void ToggleGlassEsp() {
+    SetGlassEsp(!IsGlassEspEnabled());
 }
 
 } // namespace winegod::cheats

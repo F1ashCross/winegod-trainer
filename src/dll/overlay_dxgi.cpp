@@ -170,6 +170,20 @@ LRESULT CALLBACK HookedWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam
             PostGameThreadTickIfNeeded(true);
             return 0;
         }
+        if (wParam == VK_F6) {
+            cheats::CycleGameSpeed();
+            return 0;
+        }
+        if (wParam == VK_F7) {
+            cheats::PlayerSoberUp();
+            PostGameThreadTickIfNeeded(true);
+            return 0;
+        }
+        if (wParam == VK_F8) {
+            cheats::ToggleGlassEsp();
+            PostGameThreadTickIfNeeded(true);
+            return 0;
+        }
     }
 
     if (ui::IsOverlayVisible() && g_imguiInitialized) {

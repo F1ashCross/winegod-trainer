@@ -3,6 +3,7 @@
 #include <Windows.h>
 #include <imgui.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 
@@ -99,7 +100,7 @@ void RenderOverlay(const char* backendName) {
     }
 
     // Live status telemetry
-    ImGui::TextDisabled("渲染后端: %s  |  快捷键: INS / F1~F5", backendName ? backendName : "DXGI");
+    ImGui::TextDisabled("渲染后端: %s  |  快捷键: INS / F1~F8", backendName ? backendName : "DXGI");
     ImGui::Separator();
 
     if (snap.hasProgress) {
@@ -108,19 +109,41 @@ void RenderOverlay(const char* backendName) {
         ImGui::TextDisabled("硬币: 等待读取存档子系统...");
     }
 
-    if (snap.hasPlayerStatus) {
-        ImGui::Text("玩家醉酒度: %d / %d%s",
-                    snap.playerAlcohol, snap.playerAlcoholMax,
-                    snap.playerBusted ? " [已醉倒]" : "");
-    } else {
-        ImGui::TextDisabled("玩家醉酒度: 未在对局中");
+    // Glass ESP toggle + live cup list
+    bool glassEsp = cheats::IsGlassEspEnabled();
+    if (ImGui::Checkbox("[F8] 酒杯透视 (分数)", &glassEsp)) {
+        cheats::SetGlassEsp(glassEsp);
+    }
+    if (glassEsp) {
+        if (!snap.glasses.empty()) {
+            ImGui::TextDisabled("场上 %d 杯", static_cast<int>(snap.glasses.size()));
+            int idx = 0;
+            for (const auto& g : snap.glasses) {
+                ++idx;
+                ImGui::Text("杯%d", idx);
+                ImGui::SameLine(56.0f);
+                ImGui::TextColored(ImVec4(0.98f, 0.80f, 0.30f, 1.0f), "%d 分", g.score);
+                ImGui::SameLine(122.0f);
+                ImGui::TextDisabled("%d°", g.proof);
+            }
+        } else {
+            ImGui::TextDisabled("场上没有酒杯（不在查验界面）");
+        }
     }
 
-    if (snap.hasBossStatus) {
-        ImGui::Text("Boss 醉酒度: %d / %d%s",
-                    snap.bossAlcohol, snap.bossAlcoholMax,
-                    snap.bossBusted ? " [已醉倒]" : "");
+    if (snap.hasPlayerStatus || snap.hasBossStatus) {
+        if (snap.hasPlayerStatus) {
+            ImGui::Text("玩家醉酒度: %d / %d%s",
+                        snap.playerAlcohol, snap.playerAlcoholMax,
+                        snap.playerBusted ? " [已醉倒]" : "");
+        }
+        if (snap.hasBossStatus) {
+            ImGui::Text("Boss 醉酒度: %d / %d%s",
+                        snap.bossAlcohol, snap.bossAlcoholMax,
+                        snap.bossBusted ? " [已醉倒]" : "");
+        }
     } else {
+        ImGui::TextDisabled("玩家醉酒度: 未在对局中");
         ImGui::TextDisabled("Boss 醉酒度: 未在对局中");
     }
 
@@ -166,6 +189,41 @@ void RenderOverlay(const char* backendName) {
         if (ImGui::SmallButton("恢复玩家正常醉酒上限##mj_restore")) {
             cheats::ResetPlayerMaxMode();
         }
+    }
+
+    ImGui::Separator();
+
+    // F7 sober-up (no panel, hotkey only)
+    if (ImGui::SmallButton("[F7] 醒酒 (玩家醉酒度归零)")) {
+        cheats::PlayerSoberUp();
+    }
+
+    ImGui::Separator();
+
+    // Feature 6: game speed (CE-style timer scaling)
+    ImGui::Text("游戏倍速: %.2fx%s", cheats::GetGameSpeed(),
+                snap.speedHackReady ? "" : "  [未启用]");
+    const float kSpeeds[] = {0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 5.0f};
+    for (size_t i = 0; i < sizeof(kSpeeds) / sizeof(kSpeeds[0]); ++i) {
+        if (i > 0) {
+            ImGui::SameLine();
+        }
+        char label[16]{};
+        std::snprintf(label, sizeof(label), "%.1fx##sp%zu", kSpeeds[i], i);
+        const bool active = (cheats::GetGameSpeed() == kSpeeds[i]);
+        if (active) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.88f, 0.58f, 0.16f, 0.95f));
+        }
+        if (ImGui::SmallButton(label)) {
+            cheats::SetGameSpeed(kSpeeds[i]);
+        }
+        if (active) {
+            ImGui::PopStyleColor();
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("[F6] 循环")) {
+        cheats::CycleGameSpeed();
     }
 
     ImGui::Separator();
