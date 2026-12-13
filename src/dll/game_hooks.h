@@ -36,6 +36,11 @@ struct CheatConfig {
     std::atomic<int32_t> reqSetBossAlcohol{-1};
     std::atomic<int32_t> reqSetBossMax{-1};
     std::atomic<int32_t> reqSetCoin{-1};
+
+    // Cup score writes: score can legitimately be negative, so a separate pending
+    // flag is used instead of a -1 sentinel.
+    std::atomic<bool>    reqSetGlassScorePending[3]{};
+    std::atomic<int32_t> reqSetGlassScoreValue[3]{};
 };
 
 struct LiveSnapshot {
@@ -103,6 +108,8 @@ void RequestSetPlayerMax(int32_t value);
 void RequestSetBossAlcohol(int32_t value);
 void RequestSetBossMax(int32_t value);
 void RequestSetCoin(int32_t value);
+// Rewrites the score (查验 value) of the cup currently shown in row `row` (0..2).
+void RequestSetGlassScore(int row, int32_t score);
 
 // Glass ESP (score / proof of every cup on the board).
 bool IsGlassEspEnabled() noexcept;

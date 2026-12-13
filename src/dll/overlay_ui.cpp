@@ -116,7 +116,7 @@ void RenderOverlay(const char* backendName) {
     }
     if (glassEsp) {
         if (!snap.glasses.empty()) {
-            ImGui::TextDisabled("场上 %d 杯（行序 = 屏幕左 → 右）", static_cast<int>(snap.glasses.size()));
+            ImGui::TextDisabled("场上 %d 杯（行序 = 屏幕左 -> 右）", static_cast<int>(snap.glasses.size()));
             int idx = 0;
             for (const auto& g : snap.glasses) {
                 ++idx;
@@ -204,20 +204,30 @@ void RenderOverlay(const char* backendName) {
 
     ImGui::Separator();
 
-    // Custom value panel: player / boss alcohol + caps, coins
-    if (ImGui::CollapsingHeader("自定义数值 (玩家 / Boss / 硬币)")) {
+    // Custom value panel: player / boss alcohol + caps, coins, cup scores
+    static bool custPrevOpen = false;
+    const bool custOpen = ImGui::CollapsingHeader("自定义数值 (玩家 / Boss / 硬币 / 酒杯分数)");
+    const bool custReopened = custOpen && !custPrevOpen;
+    custPrevOpen = custOpen;
+    if (custOpen) {
         static int cPlyAlc = 0;
         static int cPlyMax = 10;
         static int cBossAlc = 0;
         static int cBossMax = 10;
         static int cCoinVal = 0;
+        static int cGlassScore[3] = {0, 0, 0};
 
-        if (ImGui::SmallButton("读取当前数值##cust_sync")) {
+        if (custReopened || ImGui::SmallButton("读取当前数值##cust_sync")) {
             cPlyAlc = snap.playerAlcohol;
             cPlyMax = snap.playerAlcoholMax > 0 ? snap.playerAlcoholMax : cPlyMax;
             cBossAlc = snap.bossAlcohol;
             cBossMax = snap.bossAlcoholMax > 0 ? snap.bossAlcoholMax : cBossMax;
             cCoinVal = snap.coins;
+            for (int i = 0; i < 3; ++i) {
+                cGlassScore[i] = static_cast<int>(i) < static_cast<int>(snap.glasses.size())
+                                     ? snap.glasses[static_cast<size_t>(i)].score
+                                     : 0;
+            }
         }
         ImGui::SameLine();
         ImGui::TextDisabled("改完点「应用」，下一帧写入");
@@ -262,6 +272,32 @@ void RenderOverlay(const char* backendName) {
         }
         ImGui::SameLine();
         ImGui::TextDisabled("当前 %d / %d", snap.coins, snap.maxCoins);
+
+        ImGui::Separator();
+        if (snap.glasses.empty()) {
+            ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.25f, 1.0f), "场上没有酒杯");
+        }
+        for (int i = 0; i < 3; ++i) {
+            const bool present = static_cast<size_t>(i) < snap.glasses.size();
+            char label[48]{};
+            std::snprintf(label, sizeof(label), "杯%d 分数##glass%d", i + 1, i);
+            char btn[48]{};
+            std::snprintf(btn, sizeof(btn), "应用##glass%d_apply", i);
+            ImGui::BeginDisabled(!present);
+            ImGui::InputInt(label, &cGlassScore[i], 1, 10);
+            ImGui::SameLine();
+            if (ImGui::SmallButton(btn) && present) {
+                cheats::RequestSetGlassScore(i, cGlassScore[i]);
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if (present) {
+                const auto& g = snap.glasses[static_cast<size_t>(i)];
+                ImGui::TextDisabled("当前 %d  (%d°)", g.score, g.proof);
+            } else {
+                ImGui::TextDisabled("场上无此杯");
+            }
+        }
         ImGui::PopItemWidth();
     }
 

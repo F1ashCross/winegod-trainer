@@ -650,6 +650,25 @@ void OnGameThreadTick() {
     }
     snap.glasses = g_glasses;
 
+    // Cup score writes from the custom panel. Applied against the freshly scanned
+    // row list, so "杯1" means the left-most cup the player currently sees.
+    for (int i = 0; i < 3; ++i) {
+        if (!g_cfg.reqSetGlassScorePending[i].exchange(false, std::memory_order_acq_rel)) {
+            continue;
+        }
+        const int32_t v = g_cfg.reqSetGlassScoreValue[i].load(std::memory_order_relaxed);
+        if (static_cast<size_t>(i) >= g_glasses.size() || !g_glasses[i].drinkData) {
+            newStatus = "场上没有该杯，分数未写入";
+            continue;
+        }
+        ue5::WriteI32(reinterpret_cast<uintptr_t>(g_glasses[i].drinkData) + offsets::drink_data::kScore, v);
+        g_glasses[i].score = v;
+        snap.glasses = g_glasses;
+        char buf[96]{};
+        std::snprintf(buf, sizeof(buf), "杯%d 分数已设为 %d", i + 1, v);
+        newStatus = buf;
+    }
+
     // Log the row order whenever it changes, so a mirrored axis can be identified
     // afterwards without guessing (lateral sign + score per row).
     {
@@ -810,6 +829,16 @@ void RequestSetBossMax(int32_t value) {
 
 void RequestSetCoin(int32_t value) {
     g_cfg.reqSetCoin.store(value < 0 ? 0 : value, std::memory_order_release);
+}
+
+void RequestSetGlassScore(int row, int32_t score) {
+    if (row < 0 || row >= 3) {
+        return;
+    }
+    if (score < -9999) score = -9999;
+    if (score > 9999) score = 9999;
+    g_cfg.reqSetGlassScoreValue[row].store(score, std::memory_order_relaxed);
+    g_cfg.reqSetGlassScorePending[row].store(true, std::memory_order_release);
 }
 
 bool IsGlassEspEnabled() noexcept {
