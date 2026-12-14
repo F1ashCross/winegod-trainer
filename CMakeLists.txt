@@ -61,6 +61,8 @@ add_library(WineGodOverlay SHARED
     src/dll/game_hooks.cpp
     src/dll/overlay_dxgi.cpp
     src/dll/overlay_ui.cpp
+    src/dll/object_scan.cpp
+    src/dll/speed_hack.cpp
 )
 target_include_directories(WineGodOverlay PRIVATE
     src
@@ -70,6 +72,7 @@ target_link_libraries(WineGodOverlay PRIVATE
     imgui_dx
     minhook_lib
     d3d11.lib
+    winmm.lib
     d3d12.lib
     dxgi.lib
     user32.lib
